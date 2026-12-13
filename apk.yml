@@ -1,0 +1,152 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build
+        run: |
+          cat > AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.alnoor.sms">
+           <uses-permission android:name="android.permission.SEND_SMS"/>
+           <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+           <application android:label="Al Noor SMS">
+            <activity android:name=".Main" android:exported="true" android:launchMode="singleTop" android:configChanges="orientation|screenSize|keyboardHidden">
+             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+             <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="alnoorsms" android:host="send"/></intent-filter>
+            </activity>
+           </application>
+          </manifest>
+          EOF
+          cat > Main.java <<'EOF'
+          package com.alnoor.sms;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+          import android.telephony.SmsManager;
+          import android.widget.*;
+          import org.json.*;
+          import java.util.ArrayList;
+
+          public class Main extends Activity {
+            JSONArray list = new JSONArray();
+            TextView[] rows;
+            int[] left;
+            boolean[] bad;
+            Button send;
+            BroadcastReceiver rec;
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              try {
+                String d = getIntent().getData().getQueryParameter("d");
+                if (d != null) list = new JSONArray(d);
+              } catch (Exception e) { }
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(32, 32, 32, 32);
+              send = new Button(this);
+              final int n = list.length();
+              send.setText(n == 0 ? "Al Noor app se naam chunkar SMS dabayein" : "Sabko bhejein (" + n + ")");
+              send.setEnabled(n > 0);
+              box.addView(send);
+              rows = new TextView[n];
+              left = new int[n];
+              bad = new boolean[n];
+              for (int i = 0; i < n; i++) {
+                rows[i] = new TextView(this);
+                rows[i].setPadding(0, 24, 0, 0);
+                rows[i].setText(line(i, ""));
+                box.addView(rows[i]);
+              }
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              setContentView(s);
+              rec = new BroadcastReceiver() {
+                public void onReceive(Context c, Intent in) {
+                  int i = in.getIntExtra("i", 0);
+                  if (getResultCode() != Activity.RESULT_OK) bad[i] = true;
+                  if (--left[i] == 0) rows[i].setText(line(i, bad[i] ? "NAHI GAYA" : "BHEJ DIYA"));
+                }
+              };
+              registerReceiver(rec, new IntentFilter("com.alnoor.sms.SENT"));
+              send.setOnClickListener(new android.view.View.OnClickListener() {
+                public void onClick(android.view.View v) { start(); }
+              });
+            }
+
+            String line(int i, String status) {
+              JSONObject o = list.optJSONObject(i);
+              if (o == null) return "";
+              return o.optString("n") + "  " + o.optString("p") + "  " + status + "\n" + o.optString("m");
+            }
+
+            void start() {
+              if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission("android.permission.SEND_SMS") != 0) {
+                requestPermissions(new String[]{"android.permission.SEND_SMS"}, 1);
+                return;
+              }
+              send.setEnabled(false);
+              Handler h = new Handler();
+              for (int k = 0; k < list.length(); k++) {
+                final int i = k;
+                h.postDelayed(new Runnable() { public void run() { one(i); } }, k * 1500L);
+              }
+            }
+
+            void one(int i) {
+              try {
+                JSONObject o = list.getJSONObject(i);
+                SmsManager sm = SmsManager.getDefault();
+                ArrayList<String> parts = sm.divideMessage(o.getString("m"));
+                ArrayList<PendingIntent> sent = new ArrayList<PendingIntent>();
+                left[i] = parts.size();
+                for (int p = 0; p < parts.size(); p++) {
+                  Intent in = new Intent("com.alnoor.sms.SENT").setPackage(getPackageName()).putExtra("i", i);
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? 67108864 : 0);
+                  sent.add(PendingIntent.getBroadcast(this, i * 100 + p, in, flags));
+                }
+                rows[i].setText(line(i, "bhej rahe hain..."));
+                sm.sendMultipartTextMessage(o.getString("p"), null, parts, sent, null);
+              } catch (Exception e) {
+                rows[i].setText(line(i, "NAHI GAYA: " + e.getMessage()));
+              }
+            }
+
+            public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+              if (r.length > 0 && r[0] == 0) start();
+              else Toast.makeText(this, "SMS permission dena zaroori hai", Toast.LENGTH_LONG).show();
+            }
+
+            protected void onNewIntent(Intent in) {
+              super.onNewIntent(in);
+              setIntent(in);
+              recreate();
+            }
+
+            protected void onDestroy() {
+              unregisterReceiver(rec);
+              super.onDestroy();
+            }
+          }
+          EOF
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          JAR=$ANDROID_HOME/platforms/$(ls $ANDROID_HOME/platforms | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 21 --target-sdk-version 33 --version-code $GITHUB_RUN_NUMBER --version-name 1.0
+          mkdir classes
+          javac -source 8 -target 8 -classpath $JAR -d classes Main.java
+          $BT/d8 --min-api 21 --lib $JAR --output . classes/com/alnoor/sms/*.class
+          zip -j base.apk classes.dex
+          $BT/zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android123 -keypass android123 -alias a -keyalg RSA -keysize 2048 -validity 10000 -dname CN=AlNoor
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android123 --out AlNoorSMS.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AlNoorSMS
+          path: AlNoorSMS.apk
